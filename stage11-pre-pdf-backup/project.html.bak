@@ -1,0 +1,159 @@
+{% extends "base.html" %}
+{% block title %}{{ project.name }} - Input Data{% endblock %}
+{% block content %}
+
+<nav aria-label="breadcrumb" class="mb-2">
+  <ol class="breadcrumb">
+    <li class="breadcrumb-item"><a href="{{ url_for('pages.index') }}">Daftar Tabel</a></li>
+    <li class="breadcrumb-item active">{{ project.name }}</li>
+  </ol>
+</nav>
+
+<div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3 toolbar-sticky">
+  <div>
+    <h4 class="mb-0" id="projectTitle">{{ project.name }}</h4>
+    <div class="text-muted small" id="projectDesc">{{ project.description or "" }}</div>
+  </div>
+  <div class="d-flex gap-2 flex-wrap">
+    <button class="btn btn-outline-secondary btn-sm" onclick="openRenameModal({{ project.id }}, '{{ project.name|e }}', '{{ (project.description or '')|e }}', true)">
+      <i class="bi bi-pencil"></i> Edit Nama Tabel
+    </button>
+    <button class="btn btn-success btn-sm" onclick="openItemModal()">
+      <i class="bi bi-plus-lg"></i> Tambah Baris
+    </button>
+    <button class="btn btn-outline-primary btn-sm" onclick="promptAddColumn()">
+      <i class="bi bi-layout-three-columns"></i> Tambah Kolom
+    </button>
+    <button class="btn btn-outline-success btn-sm" onclick="openExportModal({{ project.id }})">
+      <i class="bi bi-file-earmark-excel"></i> Export Excel
+    </button>
+    <a href="{{ url_for('pages.index') }}" class="btn btn-primary btn-sm">
+      <i class="bi bi-check2-circle"></i> Simpan & Kembali ke Dashboard
+    </a>
+  </div>
+</div>
+
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-bordered align-middle mb-0 table-compact" id="itemsTable">
+      <thead class="table-light">
+        <tr class="text-center" id="itemsHeaderRow">
+          <th style="width:32px">No</th>
+          <th style="width:130px">Gambar</th>
+          <th style="width:90px">Tanggal Input</th>
+          <th style="width:100px">ID Barang</th>
+          <th style="min-width:160px">Sparepart</th>
+          <th style="min-width:180px">Deskripsi</th>
+          <th style="width:70px">Qty</th>
+          <th style="width:80px">Satuan</th>
+          <th style="width:130px">Harga / Pcs (Rp)</th>
+          <th style="width:80px">PPN (%)</th>
+          <th style="width:130px">Harga Final / Pcs (Rp)</th>
+          <th style="width:140px">Total Harga Jual (Rp)</th>
+          <th style="width:85px" id="thAksi">Aksi</th>
+        </tr>
+      </thead>
+      <tbody id="itemsTbody">
+        <!-- diisi oleh JS -->
+      </tbody>
+      <tfoot>
+        <tr class="table-light fw-semibold" id="itemsFooterRow">
+          <td colspan="11" class="text-end" id="footerTotalLabel">TOTAL KESELURUHAN (termasuk PPN)</td>
+          <td class="text-end" id="grandTotalCell">Rp 0</td>
+          <td></td>
+        </tr>
+      </tfoot>
+    </table>
+  </div>
+</div>
+
+<div class="text-center text-muted py-4 d-none" id="itemsEmpty">
+  <i class="bi bi-inbox display-6"></i>
+  <p class="mt-2 mb-0">Belum ada baris data. Klik "Tambah Baris" untuk mulai input.</p>
+</div>
+
+<div class="text-muted small mt-2">
+  <i class="bi bi-info-circle"></i>
+  PPN dihitung dari <b>Harga / Pcs</b>. Harga Final/Pcs = Harga/Pcs + (Harga/Pcs &times; PPN%). Total = Harga Final/Pcs &times; Qty. Gambar otomatis diseragamkan ukurannya. Setiap perubahan langsung tersimpan dan tercatat di halaman Riwayat.
+</div>
+
+<!-- Input file tersembunyi, dipakai bareng untuk semua baris (target barisnya diatur lewat JS) -->
+<input type="file" id="imageUploadInput" accept="image/png,image/jpeg,image/webp,image/gif" class="d-none">
+
+<!-- Modal Tambah / Edit Item -->
+<div class="modal fade" id="modalItemForm" tabindex="-1">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="modalItemFormTitle">Tambah Baris</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="row g-2">
+          <div class="col-5">
+            <label class="form-label">ID Barang <span class="text-danger">*</span></label>
+            <input type="text" class="form-control" id="itemIdBarang" placeholder="mis. SP-0012">
+            <div class="form-text">Wajib diisi & unik di tabel ini (dipakai sebagai kunci utama data).</div>
+          </div>
+          <div class="col-7">
+            <label class="form-label">Sparepart <span class="text-danger">*</span></label>
+            <input type="text" class="form-control" id="itemSparepart" placeholder="mis. Motor Sumitomo 0,5HP">
+          </div>
+        </div>
+        <div class="mb-3 mt-2">
+          <label class="form-label">Deskripsi</label>
+          <textarea class="form-control" id="itemDeskripsi" rows="3" placeholder="Bisa lebih dari 1 baris, mis.:&#10;Barang 2x&#10;Barang 3x"></textarea>
+          <div class="form-text">Tiap baris baru akan ditampilkan sejajar ke bawah (vertikal) di tabel.</div>
+        </div>
+        <div class="row g-2">
+          <div class="col-6">
+            <label class="form-label">Qty</label>
+            <input type="number" min="0" step="any" class="form-control" id="itemQty" value="1">
+          </div>
+          <div class="col-6">
+            <label class="form-label">Satuan</label>
+            <select class="form-select" id="itemSatuan">
+              <option value="UNIT">UNIT</option>
+              <option value="PCS">PCS</option>
+            </select>
+          </div>
+        </div>
+        <div class="row g-2 mt-1">
+          <div class="col-6">
+            <label class="form-label">Harga / Pcs (Rp)</label>
+            <input type="number" min="0" step="any" class="form-control" id="itemHargaPcs" value="0" oninput="previewItemModal()">
+          </div>
+          <div class="col-6">
+            <label class="form-label">PPN / Pajak (%)</label>
+            <input type="number" min="0" step="any" class="form-control" id="itemPpn" value="0" oninput="previewItemModal()">
+          </div>
+        </div>
+        <div class="mt-3 p-2 rounded bg-light border">
+          <div class="d-flex justify-content-between small text-muted">
+            <span>Harga Final / Pcs</span>
+            <span id="previewFinalPcs" class="fw-semibold text-dark">Rp 0</span>
+          </div>
+          <div class="d-flex justify-content-between small text-muted">
+            <span>Total Harga Jual (&times; Qty)</span>
+            <span id="previewTotal" class="fw-semibold text-dark">Rp 0</span>
+          </div>
+        </div>
+
+        <div id="customColumnFields"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-bs-dismiss="modal">Batal</button>
+        <button class="btn btn-primary" onclick="submitItemModal()"><i class="bi bi-check-lg"></i> Simpan</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const PROJECT_ID = {{ project.id }};
+</script>
+<script src="{{ url_for('static', filename='js/project.js') }}"></script>
+{% endblock %}

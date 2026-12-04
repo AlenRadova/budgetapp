@@ -1,0 +1,919 @@
+"""
+Budget & Penawaran Harga - Web App
+Flask + MySQL (lewat Laragon) / SQLite + SQLAlchemy
+
+Fitur:
+- Tabel dinamis (project/sheet): tambah, hapus, rename
+- Baris item dinamis di dalam tiap tabel: tambah, edit, hapus (lewat modal)
+- Perhitungan PPN per item (persen dari harga/pcs) -> harga final otomatis
+- Riwayat (history) semua perubahan data, bisa difilter tanggal/bulan/tahun
+- Laporan/filter data item berdasarkan tanggal input (tanggal spesifik, bulan, atau tahun)
+"""
+import os
+import io
+import re
+import json
+import uuid
+from datetime import datetime, timedelta
+
+from flask import Flask, render_template, request, jsonify, send_file
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.utils import secure_filename
+from PIL import Image as PILImage
+from openpyxl import Workbook
+from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.drawing.image import Image as XLImage
+
+BASE_DIR = os.path.abspath(os.path.dirname(__file__))
+
+# ---------------------------------------------------------------------------
+# KONFIGURASI UPLOAD GAMBAR ITEM
+# ---------------------------------------------------------------------------
+# Gambar disimpan sebagai file di static/uploads/items, path relatifnya disimpan
+# di database. Setiap gambar yang diupload otomatis diseragamkan ukurannya (persegi,
+# proporsional, dilatarbelakangi putih) supaya rapi dilihat di tabel maupun Excel.
+UPLOAD_SUBDIR = "uploads/items"
+UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", UPLOAD_SUBDIR)
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+ALLOWED_IMAGE_EXT = {"png", "jpg", "jpeg", "webp", "gif"}
+THUMB_CANVAS_SIZE = (300, 300)   # ukuran kanvas standar gambar tersimpan
+EXPORT_IMAGE_PX = 130            # ukuran tampil gambar waktu diexport ke Excel (samain sama ukuran di web)
+EXPORT_ROW_HEIGHT = 100          # tinggi baris (points) yang pas untuk gambar 130px
+
+# ---------------------------------------------------------------------------
+# KONFIGURASI DATABASE
+# ---------------------------------------------------------------------------
+# Default: MySQL lewat Laragon (host/port/user default Laragon: root, tanpa password).
+# Bisa dioverride lewat environment variable, atau set USE_SQLITE=1 untuk pakai
+# SQLite biasa (mis. kalau belum sempat nyalain Laragon / mau coba cepat tanpa MySQL).
+USE_SQLITE = os.environ.get("USE_SQLITE", "0") == "1"
+
+if USE_SQLITE:
+    db_uri = "sqlite:///" + os.path.join(BASE_DIR, "instance", "budget.db")
+else:
+    DB_HOST = os.environ.get("DB_HOST", "127.0.0.1")
+    DB_PORT = os.environ.get("DB_PORT", "3306")
+    DB_USER = os.environ.get("DB_USER", "root")
+    DB_PASSWORD = os.environ.get("DB_PASSWORD", "")   # default Laragon: kosong
+    DB_NAME = os.environ.get("DB_NAME", "budget_app")
+    db_uri = f"mysql+pymysql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}?charset=utf8mb4"
+
+app = Flask(__name__)
+app.config["SQLALCHEMY_DATABASE_URI"] = db_uri
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["JSON_AS_ASCII"] = False
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024  # batas upload 8MB
+
+db = SQLAlchemy(app)
+
+
+# ---------------------------------------------------------------------------
+# MODELS
+# ---------------------------------------------------------------------------
+class Project(db.Model):
+    """Satu 'tabel' / sheet, mis. 'PT Hisamitsu 1', bersifat dinamis (CRUD bebas)."""
+    __tablename__ = "projects"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(255), nullable=False)
+    description = db.Column(db.String(500), default="")
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    items = db.relationship(
+        "Item", backref="project", cascade="all, delete-orphan",
+        order_by="Item.position"
+    )
+    custom_columns = db.relationship(
+        "CustomColumn", backref="project", cascade="all, delete-orphan",
+        order_by="CustomColumn.position"
+    )
+
+    @property
+    def item_count(self):
+        return len(self.items)
+
+    @property
+    def grand_total(self):
+        return sum(i.harga_jual_total for i in self.items)
+
+    def to_dict(self, with_items=False):
+        data = {
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "created_at": self.created_at.strftime("%Y-%m-%d %H:%M") if self.created_at else "",
+            "updated_at": self.updated_at.strftime("%Y-%m-%d %H:%M") if self.updated_at else "",
+            "item_count": self.item_count,
+            "grand_total": self.grand_total,
+        }
+        if with_items:
+            data["items"] = [i.to_dict() for i in self.items]
+        return data
+
+
+class Item(db.Model):
+    """Satu baris item di dalam sebuah Project (tabel).
+
+    Primary key komposit (project_id, id_barang): ID Barang diinput manual oleh
+    user dan jadi primary key di database, tapi digabung dengan project_id supaya
+    ID Barang yang sama tetap boleh dipakai di tabel/klien yang berbeda (mis. sparepart
+    yang sama dibeli untuk 2 project berbeda) - hanya harus unik DI DALAM 1 tabel."""
+    __tablename__ = "items"
+
+    project_id = db.Column(db.Integer, db.ForeignKey("projects.id"), primary_key=True)
+    id_barang = db.Column(db.String(100), primary_key=True)   # ID/kode barang - primary key, diinput user sendiri
+    position = db.Column(db.Integer, default=0)  # urutan baris
+
+    sparepart = db.Column(db.String(500), default="")   # nama barang / sparepart
+    deskripsi = db.Column(db.Text, default="")            # keterangan/deskripsi tambahan (kolom terpisah)
+    qty = db.Column(db.Float, default=1)
+    satuan = db.Column(db.String(50), default="Unit")
+    harga_pcs = db.Column(db.Float, default=0)      # harga per pcs sebelum ppn
+    ppn_percent = db.Column(db.Float, default=0)     # persen ppn/pajak yang diinput user
+    gambar = db.Column(db.String(300), default="")   # path relatif file gambar di folder static/
+    extra_data = db.Column(db.Text, default="{}")     # nilai kolom custom, format JSON {"<column_id>": "value"}
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    # ---- perhitungan turunan ----
+    @property
+    def ppn_per_pcs(self):
+        return round(self.harga_pcs * (self.ppn_percent / 100.0), 2)
+
+    @property
+    def harga_final_pcs(self):
+        """Harga per pcs setelah ditambah ppn."""
+        return round(self.harga_pcs + self.ppn_per_pcs, 2)
+
+    @property
+    def harga_total_sebelum_ppn(self):
+        return round(self.harga_pcs * self.qty, 2)
+
+    @property
+    def harga_jual_total(self):
+        """Total harga jual (sudah termasuk ppn) = harga_final_pcs * qty."""
+        return round(self.harga_final_pcs * self.qty, 2)
+
+    @property
+    def extra_data_dict(self):
+        try:
+            return json.loads(self.extra_data) if self.extra_data else {}
+        except (TypeError, ValueError):
+            return {}
+
+    def to_dict(self):
+        return {
+            "project_id": self.project_id,
+            "id_barang": self.id_barang,
+            "position": self.position,
+            "sparepart": self.sparepart or "",
+            "deskripsi": self.deskripsi or "",
+            "qty": self.qty,
+            "satuan": self.satuan,
+            "harga_pcs": self.harga_pcs,
+            "ppn_percent": self.ppn_percent,
+            "ppn_per_pcs": self.ppn_per_pcs,
+            "harga_final_pcs": self.harga_final_pcs,
+            "harga_total_sebelum_ppn": self.harga_total_sebelum_ppn,
+            "harga_jual_total": self.harga_jual_total,
+            "gambar_url": f"/static/{self.gambar}" if self.gambar else None,
+            "extra_data": self.extra_data_dict,
+            "tanggal_input": self.created_at.strftime("%d-%m-%Y") if self.created_at else "",
+            "tanggal_input_iso": self.created_at.strftime("%Y-%m-%d") if self.created_at else "",
+            "updated_at": self.updated_at.strftime("%Y-%m-%d %H:%M") if self.updated_at else "",
+        }
+
+
+class CustomColumn(db.Model):
+    """Kolom tambahan yang didefinisikan bebas oleh user untuk satu tabel/project
+    tertentu (mis. 'Lokasi Gudang', 'Supplier', dll). Nilainya disimpan di
+    Item.extra_data sebagai JSON, dikunci pakai id kolom ini (bukan nama), supaya
+    tetap konsisten walau kolomnya nanti diganti nama."""
+    __tablename__ = "custom_columns"
+
+    id = db.Column(db.Integer, primary_key=True)
+    project_id = db.Column(db.Integer, db.ForeignKey("projects.id"), nullable=False)
+    name = db.Column(db.String(100), nullable=False)
+    position = db.Column(db.Integer, default=0)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {"id": self.id, "project_id": self.project_id, "name": self.name, "position": self.position}
+
+
+class History(db.Model):
+    """Log riwayat semua perubahan data (audit trail)."""
+    __tablename__ = "history"
+
+    id = db.Column(db.Integer, primary_key=True)
+    timestamp = db.Column(db.DateTime, default=datetime.utcnow)
+    project_id = db.Column(db.Integer, nullable=True)   # disimpan meski project sudah dihapus
+    project_name = db.Column(db.String(255), default="")
+    action = db.Column(db.String(50))       # created/updated/deleted/renamed
+    entity = db.Column(db.String(50))       # project/item
+    detail = db.Column(db.Text, default="")  # deskripsi human readable
+    before = db.Column(db.Text, default="")  # json snapshot sebelum (opsional)
+    after = db.Column(db.Text, default="")   # json snapshot sesudah (opsional)
+
+    def to_dict(self):
+        return {
+            "id": self.id,
+            "timestamp": self.timestamp.strftime("%Y-%m-%d %H:%M:%S") if self.timestamp else "",
+            "timestamp_display": self.timestamp.strftime("%d-%m-%Y %H:%M") if self.timestamp else "",
+            "project_id": self.project_id,
+            "project_name": self.project_name,
+            "action": self.action,
+            "entity": self.entity,
+            "detail": self.detail,
+            "before": self.before,
+            "after": self.after,
+        }
+
+
+def log_history(project, action, entity, detail, before=None, after=None):
+    h = History(
+        project_id=project.id if project else None,
+        project_name=project.name if project else "",
+        action=action,
+        entity=entity,
+        detail=detail,
+        before=json.dumps(before, ensure_ascii=False) if before is not None else "",
+        after=json.dumps(after, ensure_ascii=False) if after is not None else "",
+    )
+    db.session.add(h)
+
+
+# ---------------------------------------------------------------------------
+# HELPER - FILTER TANGGAL / BULAN / TAHUN (dipakai History & Laporan Item)
+# ---------------------------------------------------------------------------
+def parse_date_range(mode, value):
+    """Ubah mode+value filter jadi rentang [start, end) datetime, portable di SQLite & MySQL
+    (tidak pakai fungsi tanggal khas satu DB, cuma perbandingan datetime biasa)."""
+    if mode == "date":
+        d = datetime.strptime(value, "%Y-%m-%d")
+        start = d.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = start + timedelta(days=1)
+    elif mode == "month":
+        y_str, m_str = value.split("-")
+        y, m = int(y_str), int(m_str)
+        start = datetime(y, m, 1)
+        end = datetime(y + 1, 1, 1) if m == 12 else datetime(y, m + 1, 1)
+    elif mode == "year":
+        y = int(value)
+        start = datetime(y, 1, 1)
+        end = datetime(y + 1, 1, 1)
+    else:
+        raise ValueError("mode filter tidak dikenal")
+    return start, end
+
+
+# ---------------------------------------------------------------------------
+# PAGES
+# ---------------------------------------------------------------------------
+@app.route("/")
+def index():
+    projects = Project.query.order_by(Project.updated_at.desc()).all()
+    return render_template("index.html", projects=projects)
+
+
+@app.route("/project/<int:project_id>")
+def project_detail(project_id):
+    project = Project.query.get_or_404(project_id)
+    return render_template("project.html", project=project)
+
+
+@app.route("/history")
+def history_page():
+    return render_template("history.html")
+
+
+@app.route("/laporan")
+def laporan_page():
+    return render_template("laporan.html")
+
+
+# ---------------------------------------------------------------------------
+# API - PROJECTS (TABEL)
+# ---------------------------------------------------------------------------
+@app.route("/api/projects", methods=["GET"])
+def api_list_projects():
+    projects = Project.query.order_by(Project.updated_at.desc()).all()
+    return jsonify([p.to_dict() for p in projects])
+
+
+@app.route("/api/projects", methods=["POST"])
+def api_create_project():
+    data = request.get_json(force=True)
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "Nama tabel wajib diisi"}), 400
+
+    project = Project(name=name, description=data.get("description", ""))
+    db.session.add(project)
+    db.session.flush()
+    log_history(project, "created", "project", f"Tabel '{project.name}' dibuat")
+    db.session.commit()
+    return jsonify(project.to_dict()), 201
+
+
+@app.route("/api/projects/<int:project_id>", methods=["PUT"])
+def api_update_project(project_id):
+    project = Project.query.get_or_404(project_id)
+    data = request.get_json(force=True)
+    old_name = project.name
+
+    new_name = (data.get("name") or "").strip()
+    if new_name:
+        project.name = new_name
+    if "description" in data:
+        project.description = data.get("description", "")
+
+    if old_name != project.name:
+        log_history(project, "renamed", "project", f"Tabel '{old_name}' diganti nama menjadi '{project.name}'")
+    else:
+        log_history(project, "updated", "project", f"Tabel '{project.name}' diperbarui")
+
+    db.session.commit()
+    return jsonify(project.to_dict())
+
+
+@app.route("/api/projects/<int:project_id>", methods=["DELETE"])
+def api_delete_project(project_id):
+    project = Project.query.get_or_404(project_id)
+    name = project.name
+    log_history(project, "deleted", "project", f"Tabel '{name}' beserta {len(project.items)} item dihapus")
+    db.session.delete(project)
+    db.session.commit()
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# API - KOLOM CUSTOM (per tabel/project)
+# ---------------------------------------------------------------------------
+@app.route("/api/projects/<int:project_id>/columns", methods=["GET"])
+def api_list_columns(project_id):
+    Project.query.get_or_404(project_id)
+    cols = CustomColumn.query.filter_by(project_id=project_id).order_by(CustomColumn.position).all()
+    return jsonify([c.to_dict() for c in cols])
+
+
+@app.route("/api/projects/<int:project_id>/columns", methods=["POST"])
+def api_create_column(project_id):
+    project = Project.query.get_or_404(project_id)
+    data = request.get_json(force=True)
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"error": "Nama kolom wajib diisi"}), 400
+
+    max_pos = db.session.query(db.func.max(CustomColumn.position)).filter_by(project_id=project.id).scalar() or 0
+    col = CustomColumn(project_id=project.id, name=name, position=max_pos + 1)
+    db.session.add(col)
+    log_history(project, "created", "column", f"Kolom '{name}' ditambahkan ke tabel '{project.name}'")
+    db.session.commit()
+    return jsonify(col.to_dict()), 201
+
+
+@app.route("/api/columns/<int:column_id>", methods=["PUT"])
+def api_rename_column(column_id):
+    col = CustomColumn.query.get_or_404(column_id)
+    project = Project.query.get(col.project_id)
+    data = request.get_json(force=True)
+    old_name = col.name
+    new_name = (data.get("name") or "").strip()
+    if not new_name:
+        return jsonify({"error": "Nama kolom wajib diisi"}), 400
+    col.name = new_name
+    if project:
+        log_history(project, "renamed", "column", f"Kolom '{old_name}' di tabel '{project.name}' diganti nama menjadi '{new_name}'")
+    db.session.commit()
+    return jsonify(col.to_dict())
+
+
+@app.route("/api/columns/<int:column_id>", methods=["DELETE"])
+def api_delete_column(column_id):
+    col = CustomColumn.query.get_or_404(column_id)
+    project = Project.query.get(col.project_id)
+    name = col.name
+    db.session.delete(col)
+    if project:
+        log_history(project, "deleted", "column", f"Kolom '{name}' dihapus dari tabel '{project.name}'")
+    db.session.commit()
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# API - ITEMS (BARIS)
+# ---------------------------------------------------------------------------
+@app.route("/api/projects/<int:project_id>/items", methods=["GET"])
+def api_list_items(project_id):
+    project = Project.query.get_or_404(project_id)
+    return jsonify([i.to_dict() for i in project.items])
+
+
+@app.route("/api/projects/<int:project_id>/items", methods=["POST"])
+def api_create_item(project_id):
+    project = Project.query.get_or_404(project_id)
+    data = request.get_json(force=True)
+
+    id_barang = (data.get("id_barang") or "").strip()
+    if not id_barang:
+        return jsonify({"error": "ID Barang wajib diisi (dipakai sebagai primary key)"}), 400
+
+    existing = db.session.get(Item, (project.id, id_barang))
+    if existing is not None:
+        return jsonify({"error": f"ID Barang '{id_barang}' sudah dipakai di tabel ini. Gunakan ID Barang lain."}), 400
+
+    max_pos = db.session.query(db.func.max(Item.position)).filter_by(project_id=project.id).scalar() or 0
+
+    item = Item(
+        project_id=project.id,
+        id_barang=id_barang,
+        position=max_pos + 1,
+        sparepart=data.get("sparepart", ""),
+        deskripsi=data.get("deskripsi", ""),
+        qty=_to_float(data.get("qty"), 1),
+        satuan=data.get("satuan", "Unit"),
+        harga_pcs=_to_float(data.get("harga_pcs"), 0),
+        ppn_percent=_to_float(data.get("ppn_percent"), 0),
+        extra_data=json.dumps(data.get("extra_data") or {}, ensure_ascii=False),
+    )
+    db.session.add(item)
+    db.session.flush()
+    log_history(project, "created", "item", f"Item '{item.sparepart or '(tanpa nama)'}' (ID Barang: {item.id_barang}) ditambahkan ke '{project.name}'", after=item.to_dict())
+    project.updated_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify(item.to_dict()), 201
+
+
+@app.route("/api/projects/<int:project_id>/items/<path:id_barang>", methods=["PUT"])
+def api_update_item(project_id, id_barang):
+    item = db.session.get(Item, (project_id, id_barang))
+    if item is None:
+        return jsonify({"error": "Item tidak ditemukan"}), 404
+    project = item.project
+    before = item.to_dict()
+    data = request.get_json(force=True)
+
+    if "sparepart" in data:
+        item.sparepart = data.get("sparepart", "")
+    if "deskripsi" in data:
+        item.deskripsi = data.get("deskripsi", "")
+    if "qty" in data:
+        item.qty = _to_float(data.get("qty"), item.qty)
+    if "satuan" in data:
+        item.satuan = data.get("satuan", item.satuan)
+    if "harga_pcs" in data:
+        item.harga_pcs = _to_float(data.get("harga_pcs"), item.harga_pcs)
+    if "ppn_percent" in data:
+        item.ppn_percent = _to_float(data.get("ppn_percent"), item.ppn_percent)
+    if "extra_data" in data and isinstance(data.get("extra_data"), dict):
+        item.extra_data = json.dumps(data.get("extra_data"), ensure_ascii=False)
+
+    # ID Barang adalah primary key -> boleh diganti, tapi harus tetap unik di dalam tabel ini
+    new_id_barang = (data.get("id_barang") or "").strip() if "id_barang" in data else None
+    if new_id_barang and new_id_barang != item.id_barang:
+        clash = db.session.get(Item, (project_id, new_id_barang))
+        if clash is not None:
+            return jsonify({"error": f"ID Barang '{new_id_barang}' sudah dipakai di tabel ini. Gunakan ID Barang lain."}), 400
+        item.id_barang = new_id_barang
+
+    log_history(project, "updated", "item", f"Item '{item.sparepart or '(tanpa nama)'}' (ID Barang: {item.id_barang}) di '{project.name}' diperbarui", before=before, after=item.to_dict())
+    project.updated_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify(item.to_dict())
+
+
+@app.route("/api/projects/<int:project_id>/items/<path:id_barang>", methods=["DELETE"])
+def api_delete_item(project_id, id_barang):
+    item = db.session.get(Item, (project_id, id_barang))
+    if item is None:
+        return jsonify({"error": "Item tidak ditemukan"}), 404
+    project = item.project
+    before = item.to_dict()
+    name = item.sparepart or "(tanpa nama)"
+    _delete_image_file(item.gambar)
+    db.session.delete(item)
+    log_history(project, "deleted", "item", f"Item '{name}' (ID Barang: {id_barang}) dihapus dari '{project.name}'", before=before)
+    project.updated_at = datetime.utcnow()
+    db.session.commit()
+    return jsonify({"ok": True})
+
+
+# ---------------------------------------------------------------------------
+# API - GAMBAR ITEM (UPLOAD & HAPUS)
+# ---------------------------------------------------------------------------
+def _allowed_image_filename(filename):
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+    return ext in ALLOWED_IMAGE_EXT
+
+
+def _delete_image_file(relative_path):
+    """Hapus file gambar lama dari disk (kalau ada) supaya tidak numpuk file yatim."""
+    if not relative_path:
+        return
+    full_path = os.path.join(app.static_folder, relative_path)
+    if os.path.exists(full_path):
+        try:
+            os.remove(full_path)
+        except OSError:
+            pass
+
+
+def _save_standardized_image(file_storage, project_id, id_barang):
+    """Buka gambar yang diupload, seragamkan ukurannya jadi kanvas persegi (proporsional,
+    dilatarbelakangi putih supaya tidak gepeng/terpotong), lalu simpan sebagai JPEG.
+    Return path relatif (dari folder static/) untuk disimpan di database."""
+    img = PILImage.open(file_storage.stream)
+    img = img.convert("RGB")
+
+    thumb = img.copy()
+    padding = 20
+    thumb.thumbnail((THUMB_CANVAS_SIZE[0] - padding, THUMB_CANVAS_SIZE[1] - padding))
+
+    canvas = PILImage.new("RGB", THUMB_CANVAS_SIZE, (255, 255, 255))
+    offset = ((THUMB_CANVAS_SIZE[0] - thumb.width) // 2, (THUMB_CANVAS_SIZE[1] - thumb.height) // 2)
+    canvas.paste(thumb, offset)
+
+    safe_id = secure_filename(id_barang) or "item"
+    filename = f"{project_id}_{safe_id}_{uuid.uuid4().hex[:8]}.jpg"
+    full_path = os.path.join(UPLOAD_FOLDER, filename)
+    canvas.save(full_path, "JPEG", quality=85)
+    return f"{UPLOAD_SUBDIR}/{filename}"
+
+
+@app.route("/api/projects/<int:project_id>/items/<path:id_barang>/gambar", methods=["POST"])
+def api_upload_item_image(project_id, id_barang):
+    item = db.session.get(Item, (project_id, id_barang))
+    if item is None:
+        return jsonify({"error": "Item tidak ditemukan"}), 404
+
+    file = request.files.get("file")
+    if not file or file.filename == "":
+        return jsonify({"error": "Tidak ada file yang diupload"}), 400
+    if not _allowed_image_filename(file.filename):
+        return jsonify({"error": "Format file tidak didukung. Gunakan JPG, PNG, WEBP, atau GIF."}), 400
+
+    try:
+        new_path = _save_standardized_image(file, project_id, id_barang)
+    except Exception:
+        return jsonify({"error": "Gagal memproses gambar. Pastikan file yang diupload benar-benar file gambar."}), 400
+
+    _delete_image_file(item.gambar)
+    item.gambar = new_path
+    project = item.project
+    project.updated_at = datetime.utcnow()
+    log_history(project, "updated", "item", f"Gambar item '{item.sparepart or item.id_barang}' di '{project.name}' diperbarui")
+    db.session.commit()
+    return jsonify(item.to_dict())
+
+
+@app.route("/api/projects/<int:project_id>/items/<path:id_barang>/gambar", methods=["DELETE"])
+def api_delete_item_image(project_id, id_barang):
+    item = db.session.get(Item, (project_id, id_barang))
+    if item is None:
+        return jsonify({"error": "Item tidak ditemukan"}), 404
+
+    _delete_image_file(item.gambar)
+    item.gambar = ""
+    project = item.project
+    project.updated_at = datetime.utcnow()
+    log_history(project, "updated", "item", f"Gambar item '{item.sparepart or item.id_barang}' di '{project.name}' dihapus")
+    db.session.commit()
+    return jsonify(item.to_dict())
+
+
+@app.route("/api/items/filter", methods=["GET"])
+def api_filter_items():
+    """Laporan/filter item lintas semua tabel berdasarkan tanggal input.
+    Query params: mode=date|month|year, value sesuai mode
+      mode=date  -> value "YYYY-MM-DD" (tanggal spesifik)
+      mode=month -> value "YYYY-MM"    (bulan tertentu, semua tanggal)
+      mode=year  -> value "YYYY"       (tahun tertentu, semua bulan/tanggal)
+    """
+    mode = request.args.get("mode", "")
+    value = request.args.get("value", "")
+    if not mode or not value:
+        return jsonify({"error": "mode dan value wajib diisi"}), 400
+    try:
+        start, end = parse_date_range(mode, value)
+    except (ValueError, IndexError):
+        return jsonify({"error": "Format filter tidak valid"}), 400
+
+    items = (
+        Item.query
+        .filter(Item.created_at >= start, Item.created_at < end)
+        .order_by(Item.created_at.desc())
+        .all()
+    )
+
+    result = []
+    grand_total = 0
+    for it in items:
+        d = it.to_dict()
+        d["project_name"] = it.project.name if it.project else "(tabel terhapus)"
+        result.append(d)
+        grand_total += it.harga_jual_total
+
+    return jsonify({"items": result, "grand_total": round(grand_total, 2), "count": len(result)})
+
+
+# ---------------------------------------------------------------------------
+# API - EXPORT KE EXCEL
+# ---------------------------------------------------------------------------
+BASE_EXPORT_COLUMNS = [
+    ("No", 5),
+    ("Gambar", 20),
+    ("ID Barang", 13),
+    ("Nama Barang / Sparepart", 30),
+    ("Deskripsi", 30),
+    ("Qty", 8),
+    ("Satuan", 9),
+    ("Harga Satuan (Rp)", 18),
+    ("Total (Rp)", 18),
+]
+
+# Header pakai teks HITAM tebal di atas fill terang (bukan teks putih di atas fill gelap),
+# supaya dijamin selalu kelihatan di Excel apapun, tidak bergantung pada rendering
+# warna dengan channel alpha yang kadang bermasalah di beberapa versi Excel/OS.
+HEADER_FILL = PatternFill(start_color="FFD9DDFB", end_color="FFD9DDFB", fill_type="solid")
+HEADER_FONT = Font(color="FF000000", bold=True)
+TOTAL_FILL = PatternFill(start_color="FFEEF2FF", end_color="FFEEF2FF", fill_type="solid")
+TOTAL_FONT = Font(bold=True, size=12, color="FF000000")
+DATA_FONT = Font(color="FF000000")
+ALL_BORDER = Border(
+    left=Side(style="thin", color="FF000000"), right=Side(style="thin", color="FF000000"),
+    top=Side(style="thin", color="FF000000"), bottom=Side(style="thin", color="FF000000"),
+)
+
+
+def _safe_sheet_title(name, used_titles):
+    """Excel membatasi nama sheet maksimal 31 karakter & tidak boleh ada karakter
+    tertentu ( ] [ / \\ * ? : ). Fungsi ini merapikan nama tabel supaya aman dipakai
+    sebagai nama sheet, dan menghindari duplikat kalau ada 2 tabel bernama mirip."""
+    cleaned = re.sub(r"[\[\]\\/*?:]", "-", name).strip() or "Tabel"
+    cleaned = cleaned[:31]
+    title = cleaned
+    n = 2
+    while title in used_titles:
+        suffix = f" ({n})"
+        title = cleaned[: 31 - len(suffix)] + suffix
+        n += 1
+    used_titles.add(title)
+    return title
+
+
+def _write_project_sheet(wb, project, sheet_title):
+    """Tulis 1 sheet berupa TABEL DATA POLOS (bukan surat penawaran) meniru struktur
+    & urutan kolom di tabel web, dengan format 'All Borders', kolom Gambar diperbesar,
+    dan baris TOTAL di paling bawah berisi total harga yang sudah dihitung (termasuk PPN)."""
+    custom_cols = CustomColumn.query.filter_by(project_id=project.id).order_by(CustomColumn.position).all()
+    export_columns = BASE_EXPORT_COLUMNS + [(c.name, 18) for c in custom_cols]
+    n_cols = len(export_columns)
+
+    ws = wb.create_sheet(title=sheet_title)
+
+    # --- Header tabel item, langsung di baris 1 ---
+    header_row_idx = 1
+    for col_idx, (label, _width) in enumerate(export_columns, start=1):
+        cell = ws.cell(row=header_row_idx, column=col_idx, value=label)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = ALL_BORDER
+    ws.row_dimensions[header_row_idx].height = 24
+
+    # --- Daftar item, tersusun vertikal ke bawah, harga di kolom sampingnya ---
+    row_idx = header_row_idx + 1
+    for i, item in enumerate(project.items, start=1):
+        extra = item.extra_data_dict
+        values = [
+            i,
+            "",   # kolom Gambar diisi lewat embed image di bawah, bukan teks
+            item.id_barang or "",
+            item.sparepart or "",
+            item.deskripsi or "",
+            item.qty,
+            item.satuan,
+            item.harga_final_pcs,   # harga satuan yang sudah termasuk PPN
+            item.harga_jual_total,  # total baris ini (harga satuan x qty)
+        ] + [extra.get(str(c.id), "") for c in custom_cols]
+
+        for col_idx, val in enumerate(values, start=1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=val)
+            cell.border = ALL_BORDER
+            cell.font = DATA_FONT
+            if col_idx == 5:  # kolom Deskripsi: multi-baris tetap tampil vertikal
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+            elif col_idx in (8, 9):  # kolom harga: format Rupiah
+                cell.number_format = '#,##0'
+                cell.alignment = Alignment(horizontal="right", vertical="top")
+            elif col_idx in (1, 6, 7):  # No, Qty, Satuan
+                cell.alignment = Alignment(horizontal="center", vertical="top")
+            elif col_idx == 2:  # Gambar
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_idx > 9:  # kolom custom
+                cell.alignment = Alignment(horizontal="center", vertical="top", wrap_text=True)
+            else:
+                cell.alignment = Alignment(vertical="top", wrap_text=True)
+
+        # tempel gambar item (kalau ada file-nya) di kolom Gambar (kolom ke-2), diperbesar supaya jelas
+        if item.gambar:
+            image_full_path = os.path.join(app.static_folder, item.gambar)
+            if os.path.exists(image_full_path):
+                try:
+                    xl_img = XLImage(image_full_path)
+                    xl_img.width = EXPORT_IMAGE_PX
+                    xl_img.height = EXPORT_IMAGE_PX
+                    ws.add_image(xl_img, f"B{row_idx}")
+                except Exception:
+                    pass  # kalau file gambar corrupt/tidak terbaca, lewati saja tanpa gagalkan export
+
+        ws.row_dimensions[row_idx].height = EXPORT_ROW_HEIGHT   # seragam supaya gambar & teks pas
+        row_idx += 1
+
+    if not project.items:
+        ws.merge_cells(f"A{row_idx}:{get_column_letter(n_cols)}{row_idx}")
+        empty_cell = ws.cell(row=row_idx, column=1, value="(Belum ada item pada tabel ini)")
+        empty_cell.alignment = Alignment(horizontal="center")
+        empty_cell.font = DATA_FONT
+        row_idx += 1
+
+    # --- Baris TOTAL, berisi harga yang sudah dihitung (termasuk PPN) ---
+    total_row_idx = row_idx
+    ws.merge_cells(f"A{total_row_idx}:{get_column_letter(8)}{total_row_idx}")
+    total_label_cell = ws.cell(row=total_row_idx, column=1, value="TOTAL KESELURUHAN")
+    total_label_cell.font = TOTAL_FONT
+    total_label_cell.alignment = Alignment(horizontal="right", vertical="center")
+    total_label_cell.fill = TOTAL_FILL
+    total_label_cell.border = ALL_BORDER
+
+    total_value_cell = ws.cell(row=total_row_idx, column=9, value=project.grand_total)
+    total_value_cell.font = TOTAL_FONT
+    total_value_cell.fill = TOTAL_FILL
+    total_value_cell.number_format = '#,##0'
+    total_value_cell.alignment = Alignment(horizontal="right", vertical="center")
+    total_value_cell.border = ALL_BORDER
+
+    # kalau ada kolom custom di sebelah kanan kolom Total (Rp), beri warna latar & border juga biar rapi
+    for col_idx in range(10, n_cols + 1):
+        c = ws.cell(row=total_row_idx, column=col_idx)
+        c.fill = TOTAL_FILL
+        c.border = ALL_BORDER
+
+    for col_idx, (_label, width) in enumerate(export_columns, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+
+    ws.freeze_panes = f"A{header_row_idx + 1}"
+
+
+@app.route("/api/export", methods=["GET"])
+def api_export():
+    """Export 1 atau beberapa tabel ke satu file Excel (.xlsx), 1 sheet per tabel,
+    mengikuti struktur multi-sheet seperti file Excel budget aslinya."""
+    ids_param = request.args.get("project_ids", "")
+    ids = [int(x) for x in ids_param.split(",") if x.strip().isdigit()]
+    if not ids:
+        return jsonify({"error": "Pilih minimal 1 tabel untuk diexport"}), 400
+
+    projects = Project.query.filter(Project.id.in_(ids)).order_by(Project.name).all()
+    if not projects:
+        return jsonify({"error": "Tabel tidak ditemukan"}), 404
+
+    wb = Workbook()
+    wb.remove(wb.active)  # hapus sheet default kosong
+
+    used_titles = set()
+    for project in projects:
+        title = _safe_sheet_title(project.name, used_titles)
+        _write_project_sheet(wb, project, title)
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+
+    if len(projects) == 1:
+        safe_name = re.sub(r"[^\w\-. ]", "_", projects[0].name).strip() or "tabel"
+        filename = f"Budget_{safe_name}.xlsx"
+    else:
+        filename = f"Budget_Export_{datetime.utcnow().strftime('%Y%m%d_%H%M')}.xlsx"
+
+    return send_file(
+        buffer,
+        as_attachment=True,
+        download_name=filename,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+
+
+# ---------------------------------------------------------------------------
+# API - HISTORY
+# ---------------------------------------------------------------------------
+@app.route("/api/history", methods=["GET"])
+def api_history():
+    q = History.query
+    project_id = request.args.get("project_id")
+    action = request.args.get("action")
+    entity = request.args.get("entity")
+    keyword = request.args.get("q")
+
+    filter_mode = request.args.get("filter_mode")   # date|month|year
+    filter_value = request.args.get("filter_value")
+
+    if project_id:
+        q = q.filter(History.project_id == int(project_id))
+    if action:
+        q = q.filter(History.action == action)
+    if entity:
+        q = q.filter(History.entity == entity)
+    if keyword:
+        like = f"%{keyword}%"
+        q = q.filter(db.or_(History.detail.like(like), History.project_name.like(like)))
+    if filter_mode and filter_value:
+        try:
+            start, end = parse_date_range(filter_mode, filter_value)
+            q = q.filter(History.timestamp >= start, History.timestamp < end)
+        except (ValueError, IndexError):
+            pass
+
+    q = q.order_by(History.timestamp.desc()).limit(500)
+    return jsonify([h.to_dict() for h in q.all()])
+
+
+@app.route("/api/history/<int:history_id>/restore-item", methods=["POST"])
+def api_restore_item(history_id):
+    """Kembalikan item ke kondisi 'before' dari sebuah entri history (undo edit/hapus)."""
+    h = History.query.get_or_404(history_id)
+    if h.entity != "item" or not h.before:
+        return jsonify({"error": "Entri history ini tidak bisa dipulihkan"}), 400
+
+    snapshot = json.loads(h.before)
+    project = Project.query.get(h.project_id)
+    if not project:
+        return jsonify({"error": "Tabel asal sudah tidak ada"}), 400
+
+    id_barang = snapshot.get("id_barang")
+    if not id_barang:
+        return jsonify({"error": "Snapshot lama ini tidak punya ID Barang, tidak bisa dipulihkan otomatis"}), 400
+
+    item = db.session.get(Item, (project.id, id_barang))
+    if item is None:
+        # item sudah dihapus permanen -> buat baru dengan data snapshot
+        item = Item(project_id=project.id, id_barang=id_barang)
+        db.session.add(item)
+
+    item.sparepart = snapshot.get("sparepart", "")
+    item.deskripsi = snapshot.get("deskripsi", "")
+    item.qty = snapshot["qty"]
+    item.satuan = snapshot["satuan"]
+    item.harga_pcs = snapshot["harga_pcs"]
+    item.ppn_percent = snapshot["ppn_percent"]
+
+    log_history(project, "updated", "item", f"Item '{item.sparepart}' (ID Barang: {item.id_barang}) dipulihkan dari riwayat", after=item.to_dict())
+    db.session.commit()
+    return jsonify(item.to_dict())
+
+
+# ---------------------------------------------------------------------------
+# HELPERS
+# ---------------------------------------------------------------------------
+def _to_float(val, default=0):
+    try:
+        if val is None or val == "":
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def init_db():
+    with app.app_context():
+        try:
+            db.create_all()
+        except Exception as e:
+            print("=" * 70)
+            print("GAGAL KONEK KE DATABASE.")
+            if USE_SQLITE:
+                print(f"Detail error: {e}")
+            else:
+                print("Pastikan:")
+                print("  1) Laragon sudah di-Start (MySQL menyala, cek ikon Laragon).")
+                print(f"  2) Database '{DB_NAME}' sudah dibuat (lewat HeidiSQL / phpMyAdmin di Laragon):")
+                print(f"        CREATE DATABASE {DB_NAME};")
+                print("  3) Kalau user/password MySQL kamu beda dari default Laragon,")
+                print("     set environment variable DB_USER / DB_PASSWORD / DB_HOST / DB_PORT / DB_NAME.")
+                print("  Atau, untuk coba cepat tanpa MySQL, jalankan dengan:")
+                print("        set USE_SQLITE=1   (Windows cmd)")
+                print("        $env:USE_SQLITE=1  (PowerShell)")
+                print(f"  Detail error asli: {e}")
+            print("=" * 70)
+            raise
+
+
+init_db()
+
+
+if __name__ == "__main__":
+    app.run(debug=True, host="0.0.0.0", port=5000)

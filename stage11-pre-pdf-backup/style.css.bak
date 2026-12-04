@@ -1,0 +1,140 @@
+:root {
+  --brand: #4f46e5;
+  --brand-dark: #3730a3;
+}
+
+body {
+  background: #f5f6fa;
+}
+
+.app-navbar {
+  background: linear-gradient(90deg, var(--brand), var(--brand-dark));
+}
+
+.project-card {
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+  transition: transform .12s ease, box-shadow .12s ease;
+}
+.project-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(0,0,0,.08);
+}
+
+.card {
+  border-radius: 14px;
+  border: 1px solid #e5e7eb;
+}
+
+/* --- Toolbar tombol (Tambah Baris, Tambah Kolom, dll) menempel di bawah navbar saat discroll,
+   supaya user tidak perlu scroll ke atas lagi kalau data yang diinput sudah banyak --- */
+.toolbar-sticky {
+  position: sticky;
+  top: 60px;
+  z-index: 1015;
+  background: #f5f6fa;
+  padding: 10px 4px;
+  border-bottom: 1px solid #e5e7eb;
+}
+
+#itemsTable td, #laporanTbody td {
+  vertical-align: middle;
+}
+/* --- Tabel lebih compact: padding & font sedikit lebih kecil supaya lebih ringkas dilihat --- */
+.table-compact th, .table-compact td {
+  padding: .4rem .5rem;
+  font-size: .875rem;
+}
+.table-compact thead th {
+  font-size: .8rem;
+}
+.row-no {
+  text-align: center;
+  color: #6b7280;
+}
+.cell-muted {
+  color: #6b7280;
+  font-size: .85em;
+}
+.cell-desc {
+  white-space: pre-line;   /* baris baru (enter) di deskripsi tampil sejajar vertikal ke bawah */
+  max-width: 280px;
+}
+
+/* --- Kolom Gambar item: ukuran thumbnail diseragamkan supaya rapi & cukup besar dilihat --- */
+.img-cell {
+  width: 142px;
+  text-align: center;
+  padding: 6px !important;
+}
+.img-wrapper {
+  position: relative;
+  width: 130px;
+  height: 130px;
+  margin: 0 auto;
+}
+.img-thumb {
+  width: 130px;
+  height: 130px;
+  object-fit: cover;
+  border-radius: 8px;
+  border: 1px solid #e5e7eb;
+  cursor: pointer;
+  display: block;
+}
+.img-upload-btn {
+  width: 130px;
+  height: 130px;
+  border: 2px dashed #c7c7f5;
+  border-radius: 8px;
+  background: #f5f6ff;
+  color: var(--brand);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 2rem;
+  padding: 0;
+}
+.img-upload-btn:hover {
+  background: #eef2ff;
+}
+.img-remove-btn {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #dc2626;
+  color: #fff;
+  border: 2px solid #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: .7rem;
+  line-height: 1;
+  padding: 0;
+  cursor: pointer;
+}
+.img-thumb-readonly {
+  width: 60px;
+  height: 60px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid #e5e7eb;
+  display: block;
+  margin: 0 auto;
+}
+
+.history-item {
+  border-left: 4px solid var(--brand);
+}
+.history-item.action-created { border-left-color: #16a34a; }
+.history-item.action-updated { border-left-color: #d97706; }
+.history-item.action-renamed { border-left-color: #0ea5e9; }
+.history-item.action-deleted { border-left-color: #dc2626; }
+
+.badge-action {
+  text-transform: capitalize;
+}

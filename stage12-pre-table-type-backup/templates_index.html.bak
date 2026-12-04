@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}Daftar Tabel - Budget & Penawaran Harga{% endblock %}
+{% block content %}
+
+<div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+  <div>
+    <h4 class="mb-0">Daftar Tabel</h4>
+    <div class="text-muted small">Setiap tabel mewakili satu sheet/project (mis. nama klien). Bisa ditambah, diganti nama, atau dihapus kapan saja.</div>
+  </div>
+  <button class="btn btn-primary" data-bs-toggle="modal" data-bs-target="#modalNewProject">
+    <i class="bi bi-plus-lg"></i> Tambah Tabel
+  </button>
+</div>
+
+<div class="row g-3" id="projectGrid">
+  {% for p in projects %}
+  <div class="col-md-6 col-lg-4" data-project-card="{{ p.id }}">
+    <div class="card project-card h-100">
+      <div class="card-body">
+        <div class="d-flex justify-content-between align-items-start">
+          <h5 class="card-title mb-1">{{ p.name }}</h5>
+          <div class="dropdown">
+            <button class="btn btn-sm btn-link text-muted" data-bs-toggle="dropdown"><i class="bi bi-three-dots-vertical"></i></button>
+            <ul class="dropdown-menu dropdown-menu-end">
+              <li><a class="dropdown-item" href="#" onclick="openRenameModal({{ p.id }}, '{{ p.name|e }}', '{{ (p.description or '')|e }}'); return false;"><i class="bi bi-pencil me-2"></i>Edit / Rename</a></li>
+              <li><a class="dropdown-item text-danger" href="#" onclick="deleteProject({{ p.id }}, '{{ p.name|e }}'); return false;"><i class="bi bi-trash me-2"></i>Hapus</a></li>
+            </ul>
+          </div>
+        </div>
+        <p class="text-muted small mb-2">{{ p.description or "Tidak ada deskripsi" }}</p>
+        <div class="d-flex justify-content-between small text-muted mb-2">
+          <span><i class="bi bi-list-ol"></i> {{ p.item_count }} item</span>
+          <span>Update: {{ p.updated_at }}</span>
+        </div>
+        <div class="fw-semibold fs-5 text-success">Rp {{ "{:,.0f}".format(p.grand_total).replace(",", ".") }}</div>
+        <div class="small text-muted">Total harga jual (termasuk PPN)</div>
+      </div>
+      <div class="card-footer bg-transparent">
+        <a href="{{ url_for('pages.project_detail', project_id=p.id) }}" class="btn btn-outline-primary w-100">
+          <i class="bi bi-pencil-square"></i> Buka & Input Data
+        </a>
+      </div>
+    </div>
+  </div>
+  {% endfor %}
+</div>
+
+{% if not projects %}
+<div class="text-center text-muted py-5" id="emptyState">
+  <i class="bi bi-inbox display-4"></i>
+  <p class="mt-3">Belum ada tabel. Klik "Tambah Tabel" untuk membuat tabel baru (contoh: nama klien / project).</p>
+</div>
+{% endif %}
+
+<!-- Modal Tambah Tabel -->
+<div class="modal fade" id="modalNewProject" tabindex="-1">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">Tambah Tabel Baru</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-3">
+          <label class="form-label">Nama Tabel (mis. nama klien / project)</label>
+          <input type="text" class="form-control" id="newProjectName" placeholder="PT Contoh Sejahtera">
+        </div>
+        <div class="mb-3">
+          <label class="form-label">Deskripsi (opsional)</label>
+          <input type="text" class="form-control" id="newProjectDesc" placeholder="Budget project ...">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" data-bs-dismiss="modal">Batal</button>
+        <button class="btn btn-primary" onclick="createProject()">Simpan</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+{% endblock %}

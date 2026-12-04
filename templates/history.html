@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Riwayat Perubahan{% endblock %}
+{% block content %}
+
+<div class="mb-3">
+  <h4 class="mb-0">Riwayat Perubahan</h4>
+  <div class="text-muted small">Semua aktivitas tambah / ubah / hapus tabel maupun item tercatat di sini.</div>
+</div>
+
+<div class="card mb-3">
+  <div class="card-body">
+    <div class="row g-2 align-items-end">
+      <div class="col-md-2 col-6">
+        <label class="form-label small mb-1">Jenis</label>
+        <select class="form-select form-select-sm" id="filterEntity" onchange="loadHistory()">
+          <option value="">Semua Jenis</option>
+          <option value="project">Tabel</option>
+          <option value="item">Item</option>
+        </select>
+      </div>
+      <div class="col-md-2 col-6">
+        <label class="form-label small mb-1">Aksi</label>
+        <select class="form-select form-select-sm" id="filterAction" onchange="loadHistory()">
+          <option value="">Semua Aksi</option>
+          <option value="created">Ditambahkan</option>
+          <option value="updated">Diubah</option>
+          <option value="renamed">Diganti Nama</option>
+          <option value="deleted">Dihapus</option>
+        </select>
+      </div>
+      <div class="col-md-2 col-6">
+        <label class="form-label small mb-1">Filter Waktu</label>
+        <select class="form-select form-select-sm" id="filterMode" onchange="onFilterModeChange()">
+          <option value="">Semua Waktu</option>
+          <option value="date">Tanggal Spesifik</option>
+          <option value="month">Bulan</option>
+          <option value="year">Tahun</option>
+        </select>
+      </div>
+      <div class="col-md-2 col-6">
+        <label class="form-label small mb-1">&nbsp;</label>
+        <input type="date" class="form-control form-control-sm d-none" id="filterValueDate" onchange="loadHistory()">
+        <input type="month" class="form-control form-control-sm d-none" id="filterValueMonth" onchange="loadHistory()">
+        <input type="number" class="form-control form-control-sm d-none" id="filterValueYear" placeholder="Contoh: 2026" onchange="loadHistory()">
+      </div>
+      <div class="col-md-4 col-12">
+        <label class="form-label small mb-1">Cari</label>
+        <input type="text" class="form-control form-control-sm" id="filterKeyword" placeholder="Cari nama tabel / item..." onkeyup="debouncedHistory()">
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="list-group" id="historyList"></div>
+<div class="text-center text-muted py-5 d-none" id="historyEmpty">
+  <i class="bi bi-clock-history display-4"></i>
+  <p class="mt-3">Belum ada riwayat untuk filter ini.</p>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/history.js') }}"></script>
+{% endblock %}

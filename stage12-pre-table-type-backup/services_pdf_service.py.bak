@@ -1,0 +1,233 @@
+"""Pembuatan file PDF (.pdf) untuk export 1 atau beberapa tabel/project.
+
+Mempertahankan informasi yang sama dengan services/excel_service.py (kolom
+dasar, urutan, custom column, gambar, grand total) -- hanya format output
+yang berbeda. services/excel_service.py TIDAK dihapus/diubah (lihat
+DEVELOPMENT.md, bagian "Excel legacy" Stage 11); pdf_service.py ini murni
+tambahan baru yang sekarang dipanggil dari routes/export.py.
+
+Library: ReportLab (Platypus: SimpleDocTemplate + Table, bukan Canvas
+manual) -- dipilih karena pure-Python (tidak butuh dependency sistem
+tambahan di Windows/Laragon) dan Table/TableStyle sudah menangani page
+break otomatis untuk tabel panjang, termasuk mengulang header di halaman
+berikutnya (repeatRows).
+
+CATATAN KETERBATASAN FONT (lihat DEVELOPMENT.md untuk detail): font
+default ReportLab (Helvetica, base-14 PDF font) mendukung karakter Latin
+standar (termasuk teks Bahasa Indonesia tanpa diakritik khusus) tetapi
+TIDAK mendukung emoji atau aksara non-Latin (mis. Kanji, Arab, Cyrillic).
+Karakter yang tidak didukung font akan tampil sebagai kotak/hilang di
+PDF -- ini keterbatasan bawaan ReportLab base font, BUKAN sesuatu yang
+diam-diam diubah/disensor oleh service ini (teks aslinya tidak dimodifikasi
+sama sekali, hanya rendering-nya yang terbatas pada font ini).
+"""
+import io
+import os
+import re
+from datetime import datetime
+
+from flask import current_app
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_RIGHT
+from reportlab.lib.pagesizes import A4, landscape
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import cm
+from reportlab.platypus import (
+    Image as RLImage,
+    PageBreak,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
+
+from models import CustomColumn
+
+# ---------------------------------------------------------------------------
+# Style & layout constants
+# ---------------------------------------------------------------------------
+PAGE_SIZE = landscape(A4)
+MARGIN = 1.7 * cm
+
+HEADER_BG = colors.HexColor("#D9DDFB")   # sama nuansa dengan HEADER_FILL di excel_service.py
+TOTAL_BG = colors.HexColor("#EEF2FF")    # sama nuansa dengan TOTAL_FILL di excel_service.py
+GRID_COLOR = colors.black
+
+IMAGE_THUMB_CM = 2.2  # ukuran thumbnail gambar di PDF (cm)
+
+# Lebar kolom dasar (cm) -- urutan & makna kolom identik dengan BASE_EXPORT_COLUMNS
+# di services/excel_service.py, hanya representasi lebar diubah ke satuan cm untuk ReportLab.
+BASE_EXPORT_COLUMNS = [
+    ("No", 0.9),
+    ("Gambar", 2.6),
+    ("ID Barang", 2.4),
+    ("Nama Barang / Sparepart", 4.6),
+    ("Deskripsi", 4.6),
+    ("Qty", 1.4),
+    ("Satuan", 1.8),
+    ("Harga Satuan (Rp)", 3.0),
+    ("Total (Rp)", 3.0),
+]
+CUSTOM_COLUMN_WIDTH_CM = 2.8
+
+_styles = getSampleStyleSheet()
+_TITLE_STYLE = ParagraphStyle("pdf_title", parent=_styles["Title"], fontSize=16, spaceAfter=2)
+_SUBTITLE_STYLE = ParagraphStyle("pdf_subtitle", parent=_styles["Normal"], fontSize=10, textColor=colors.HexColor("#555555"))
+_HEADER_CELL_STYLE = ParagraphStyle(
+    "header_cell", parent=_styles["Normal"], fontSize=8, leading=10,
+    alignment=TA_CENTER, fontName="Helvetica-Bold",
+)
+_BODY_CELL_STYLE = ParagraphStyle("body_cell", parent=_styles["Normal"], fontSize=8, leading=10)
+_BODY_CELL_CENTER_STYLE = ParagraphStyle("body_cell_center", parent=_BODY_CELL_STYLE, alignment=TA_CENTER)
+_BODY_CELL_RIGHT_STYLE = ParagraphStyle("body_cell_right", parent=_BODY_CELL_STYLE, alignment=TA_RIGHT)
+_TOTAL_LABEL_STYLE = ParagraphStyle("total_label", parent=_styles["Normal"], fontSize=10, fontName="Helvetica-Bold", alignment=TA_RIGHT)
+_TOTAL_VALUE_STYLE = ParagraphStyle("total_value", parent=_styles["Normal"], fontSize=10, fontName="Helvetica-Bold", alignment=TA_RIGHT)
+_EMPTY_STYLE = ParagraphStyle("empty_row", parent=_styles["Normal"], fontSize=9, alignment=TA_CENTER, textColor=colors.HexColor("#666666"))
+
+
+def _format_rupiah(value):
+    """Format angka sebagai Rupiah, konsisten persis dengan formatRupiah() di
+    static/js/app.js: "Rp " + toLocaleString("id-ID") -> pemisah ribuan titik,
+    tanpa desimal."""
+    try:
+        n = round(float(value))
+    except (TypeError, ValueError):
+        n = 0
+    return "Rp " + f"{int(n):,}".replace(",", ".")
+
+
+def _safe_filename_part(name):
+    """Sama persis dengan pola sanitasi nama file di excel_service.build_export_file()."""
+    return re.sub(r"[^\w\-. ]", "_", name).strip() or "tabel"
+
+
+def _p(text, style):
+    """Bungkus teks sebagai Paragraph (supaya bisa wrap otomatis di dalam sel tabel)."""
+    if text is None or text == "":
+        return ""
+    return Paragraph(str(text), style)
+
+
+def _build_project_table(project):
+    """Bangun 1 objek Table ReportLab untuk 1 project, isi & urutan kolom sama
+    dengan _write_project_sheet() di excel_service.py."""
+    custom_cols = CustomColumn.query.filter_by(project_id=project.id).order_by(CustomColumn.position).all()
+    export_columns = BASE_EXPORT_COLUMNS + [(c.name, CUSTOM_COLUMN_WIDTH_CM) for c in custom_cols]
+
+    header_row = [_p(label, _HEADER_CELL_STYLE) for label, _w in export_columns]
+    data_rows = [header_row]
+    row_heights = [0.8 * cm]
+
+    for i, item in enumerate(project.items, start=1):
+        extra = item.extra_data_dict
+
+        # kolom Gambar: coba render thumbnail; kalau file tidak ada/corrupt, SKIP
+        # gambar tapi tetap lanjutkan baris (tidak menggagalkan seluruh export)
+        gambar_cell = ""
+        if item.gambar:
+            image_full_path = os.path.join(current_app.static_folder, item.gambar)
+            if os.path.exists(image_full_path):
+                try:
+                    gambar_cell = RLImage(image_full_path, width=IMAGE_THUMB_CM * cm, height=IMAGE_THUMB_CM * cm)
+                except Exception:
+                    gambar_cell = ""  # file ada tapi corrupt/format tidak didukung -> skip gambar saja
+
+        row = [
+            _p(i, _BODY_CELL_CENTER_STYLE),
+            gambar_cell,
+            _p(item.id_barang or "", _BODY_CELL_STYLE),
+            _p(item.sparepart or "", _BODY_CELL_STYLE),
+            _p(item.deskripsi or "", _BODY_CELL_STYLE),
+            _p(item.qty, _BODY_CELL_CENTER_STYLE),
+            _p(item.satuan, _BODY_CELL_CENTER_STYLE),
+            _p(_format_rupiah(item.harga_final_pcs), _BODY_CELL_RIGHT_STYLE),   # sudah termasuk PPN, sama seperti excel_service
+            _p(_format_rupiah(item.harga_jual_total), _BODY_CELL_RIGHT_STYLE),  # total baris = harga_final_pcs * qty
+        ]
+        for c in custom_cols:
+            row.append(_p(extra.get(str(c.id), ""), _BODY_CELL_CENTER_STYLE))
+
+        data_rows.append(row)
+        row_heights.append(max(IMAGE_THUMB_CM * cm + 0.2 * cm, 1.0 * cm) if gambar_cell else 1.0 * cm)
+
+    n_cols = len(export_columns)
+
+    if not project.items:
+        empty_row = [_p("(Belum ada item pada tabel ini)", _EMPTY_STYLE)] + [""] * (n_cols - 1)
+        data_rows.append(empty_row)
+        row_heights.append(1.0 * cm)
+
+    # --- baris TOTAL KESELURUHAN, nilainya dari project.grand_total (bukan hitung ulang) ---
+    total_row = [""] * n_cols
+    total_row[0] = _p("TOTAL KESELURUHAN", _TOTAL_LABEL_STYLE)
+    total_row[8] = _p(_format_rupiah(project.grand_total), _TOTAL_VALUE_STYLE)
+    data_rows.append(total_row)
+    row_heights.append(0.9 * cm)
+    total_row_idx = len(data_rows) - 1
+
+    col_widths = [w * cm for _label, w in export_columns]
+    table = Table(data_rows, colWidths=col_widths, rowHeights=row_heights, repeatRows=1)
+
+    style_cmds = [
+        ("GRID", (0, 0), (-1, -1), 0.5, GRID_COLOR),
+        ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("BACKGROUND", (0, total_row_idx), (-1, total_row_idx), TOTAL_BG),
+        ("SPAN", (0, total_row_idx), (7, total_row_idx)),  # merge label TOTAL KESELURUHAN (kolom 1-8, index 0-7)
+    ]
+    if not project.items:
+        empty_row_idx = 1
+        style_cmds.append(("SPAN", (0, empty_row_idx), (n_cols - 1, empty_row_idx)))
+
+    table.setStyle(TableStyle(style_cmds))
+    return table
+
+
+def build_export_pdf(projects):
+    """Bangun 1 file PDF (multi-section, 1 section per project) dari daftar
+    Project. Pola return sama dengan build_export_file() di excel_service.py:
+    (buffer: io.BytesIO, filename: str) -- supaya routes/export.py hanya
+    perlu ganti satu baris import + mimetype.
+
+    READ ONLY: fungsi ini tidak melakukan db.session.commit() atau perubahan
+    data apapun -- murni membaca data yang sudah ada."""
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=PAGE_SIZE,
+        leftMargin=MARGIN, rightMargin=MARGIN, topMargin=MARGIN, bottomMargin=MARGIN,
+        title="Budget Export",
+    )
+
+    generated_at = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    story = []
+    for idx, project in enumerate(projects):
+        story.append(Paragraph("BUDGETAPP", _TITLE_STYLE))
+        story.append(Paragraph(project.name, ParagraphStyle("project_name", parent=_styles["Heading2"], spaceAfter=4)))
+        story.append(Paragraph(
+            f"Jumlah item: {project.item_count} &nbsp;&nbsp;|&nbsp;&nbsp; Digenerate: {generated_at}",
+            _SUBTITLE_STYLE,
+        ))
+        story.append(Spacer(1, 0.4 * cm))
+        story.append(_build_project_table(project))
+
+        if idx < len(projects) - 1:
+            story.append(PageBreak())
+
+    doc.build(story, onFirstPage=_add_page_number, onLaterPages=_add_page_number)
+    buffer.seek(0)
+
+    if len(projects) == 1:
+        filename = f"Budget_{_safe_filename_part(projects[0].name)}.pdf"
+    else:
+        filename = f"Budget_Export_{datetime.utcnow().strftime('%Y%m%d_%H%M')}.pdf"
+
+    return buffer, filename
+
+
+def _add_page_number(canvas, doc):
+    """Nomor halaman sederhana di kanan-bawah tiap halaman."""
+    canvas.saveState()
+    canvas.setFont("Helvetica", 8)
+    canvas.drawRightString(PAGE_SIZE[0] - MARGIN, 0.8 * cm, f"Halaman {doc.page}")
+    canvas.restoreState()

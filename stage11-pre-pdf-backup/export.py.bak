@@ -1,0 +1,30 @@
+"""API Export tabel/project ke file Excel (.xlsx)."""
+from flask import Blueprint, request, jsonify, send_file
+
+from models import Project
+from services.excel_service import build_export_file
+
+export_bp = Blueprint("export", __name__)
+
+
+@export_bp.route("/api/export", methods=["GET"])
+def api_export():
+    """Export 1 atau beberapa tabel ke satu file Excel (.xlsx), 1 sheet per tabel,
+    mengikuti struktur multi-sheet seperti file Excel budget aslinya."""
+    ids_param = request.args.get("project_ids", "")
+    ids = [int(x) for x in ids_param.split(",") if x.strip().isdigit()]
+    if not ids:
+        return jsonify({"error": "Pilih minimal 1 tabel untuk diexport"}), 400
+
+    projects = Project.query.filter(Project.id.in_(ids)).order_by(Project.name).all()
+    if not projects:
+        return jsonify({"error": "Tabel tidak ditemukan"}), 404
+
+    buffer, filename = build_export_file(projects)
+
+    return send_file(
+        buffer,
+        as_attachment=True,
+        download_name=filename,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )

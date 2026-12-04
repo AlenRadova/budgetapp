@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Laporan / Filter Data{% endblock %}
+{% block content %}
+
+<div class="mb-3">
+  <h4 class="mb-0">Laporan / Filter Data</h4>
+  <div class="text-muted small">Lihat semua item yang pernah diinput, dari semua tabel, berdasarkan tanggal input.</div>
+</div>
+
+<div class="card mb-3">
+  <div class="card-body">
+    <div class="row g-2 align-items-end">
+      <div class="col-md-3 col-6">
+        <label class="form-label small mb-1">Filter Berdasarkan</label>
+        <select class="form-select" id="filterMode" onchange="onFilterModeChange()">
+          <option value="date">Tanggal Spesifik</option>
+          <option value="month">Bulan (semua tanggal)</option>
+          <option value="year">Tahun (semua bulan)</option>
+        </select>
+      </div>
+      <div class="col-md-3 col-6">
+        <label class="form-label small mb-1">Nilai</label>
+        <input type="date" class="form-control" id="filterValueDate">
+        <input type="month" class="form-control d-none" id="filterValueMonth">
+        <input type="number" class="form-control d-none" id="filterValueYear" placeholder="Contoh: 2026">
+      </div>
+      <div class="col-md-2 col-6">
+        <button class="btn btn-primary w-100" onclick="applyFilter()"><i class="bi bi-funnel"></i> Terapkan</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="laporanSummary" class="d-none">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+    <div class="text-muted small" id="laporanSubtitle"></div>
+    <div class="fw-semibold fs-5 text-success" id="laporanGrandTotal">Rp 0</div>
+  </div>
+
+  <div class="card">
+    <div class="table-responsive">
+      <table class="table table-bordered align-middle mb-0 table-compact">
+        <thead class="table-light">
+          <tr class="text-center">
+            <th style="width:56px">Gambar</th>
+            <th style="width:36px">No</th>
+            <th style="width:100px">Tanggal Input</th>
+            <th style="min-width:150px">Tabel / Klien</th>
+            <th style="width:110px">ID Barang</th>
+            <th style="min-width:170px">Sparepart</th>
+            <th style="min-width:180px">Deskripsi</th>
+            <th style="width:70px">Qty</th>
+            <th style="width:90px">Satuan</th>
+            <th style="width:130px">Harga / Pcs (Rp)</th>
+            <th style="width:80px">PPN (%)</th>
+            <th style="width:130px">Harga Final / Pcs (Rp)</th>
+            <th style="width:150px">Total Harga Jual (Rp)</th>
+          </tr>
+        </thead>
+        <tbody id="laporanTbody"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div class="text-center text-muted py-5" id="laporanEmpty">
+  <i class="bi bi-funnel display-4"></i>
+  <p class="mt-3">Pilih filter tanggal / bulan / tahun di atas, lalu klik "Terapkan" untuk melihat data.</p>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/laporan.js') }}"></script>
+{% endblock %}
